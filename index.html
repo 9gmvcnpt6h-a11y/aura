@@ -48,10 +48,10 @@ label.sw input{width:22px;height:22px;accent-color:var(--hot)}
 
 <section aria-label="Sound">
   <div class="between"><span>Speed</span><span class="val" id="spdV">1.00×</span></div>
-  <input type="range" id="spd" min="0.5" max="2" step="0.05" value="1" aria-label="Speed">
-  <label class="sw"><span>Pitch follows speed <span class="val" id="stV"></span></span><input type="checkbox" id="vinyl" checked></label>
-  <div class="between"><span>Bass boost</span><span class="val" id="bassV">0 dB</span></div>
-  <input type="range" id="bass" min="0" max="18" step="1" value="0" aria-label="Bass boost">
+  <input type="range" id="spd" min="0.25" max="2.5" step="0.05" value="1" aria-label="Speed">
+  <div class="between"><span>Pitch</span><span class="val" id="stV"></span></div>
+  <div class="between"><span>Bass boost</span><span class="val" id="bassV">0%</span></div>
+  <input type="range" id="bass" min="0" max="100" step="1" value="0" aria-label="Bass boost">
 </section>
 
 <section aria-label="Library">
@@ -82,57 +82,80 @@ const all=()=>tx('readonly',s=>s.getAll()).then(a=>a.sort((x,y)=>x.added-y.added
 const put=r=>tx('readwrite',s=>s.put(r));
 const del=id=>tx('readwrite',s=>s.delete(id));
 
-/* ---------- audio engine ---------- */
-const a=new Audio();a.preload='metadata';
-let ctx,bassF,tracks=[],idx=-1,url=null,seeking=false;
-function graph(){
+/* ---------- audio engine: Web Audio buffer, speed and pitch move together ---------- */
+try{navigator.audioSession.type='playback'}catch(e){}
+let ctx,nodes={},buf=null,src=null,offset=0,startCtx=0,curRate=1,playing=false,tracks=[],idx=-1,seeking=false,loadId=0;
+function setup(){
   if(ctx)return;
   ctx=new (window.AudioContext||window.webkitAudioContext)();
-  const src=ctx.createMediaElementSource(a);
-  bassF=ctx.createBiquadFilter();bassF.type='lowshelf';bassF.frequency.value=90;
-  src.connect(bassF);bassF.connect(ctx.destination);
+  const bassF=ctx.createBiquadFilter();bassF.type='lowshelf';bassF.frequency.value=90;
+  const punch=ctx.createBiquadFilter();punch.type='peaking';punch.frequency.value=55;punch.Q.value=1.1;
+  const shaper=ctx.createWaveShaper();shaper.oversample='4x';
+  const comp=ctx.createDynamicsCompressor();comp.threshold.value=-14;comp.knee.value=8;comp.ratio.value=8;comp.attack.value=0.003;comp.release.value=0.15;
+  const out=ctx.createGain();
+  bassF.connect(punch);punch.connect(shaper);shaper.connect(comp);comp.connect(out);out.connect(ctx.destination);
+  nodes={bassF,punch,shaper,out};
   applyDsp();
 }
+const pos=()=>buf?Math.min(buf.duration,offset+(playing?(ctx.currentTime-startCtx)*curRate:0)):0;
 function applyDsp(){
-  const s=+$('spd').value,v=$('vinyl').checked,b=+$('bass').value;
-  a.playbackRate=s;
-  a.preservesPitch=a.mozPreservesPitch=a.webkitPreservesPitch=!v;
-  if(bassF)bassF.gain.value=b;
+  const s=+$('spd').value,b=+$('bass').value;
   $('spdV').textContent=s.toFixed(2)+'×';
-  const st=v?12*Math.log2(s):0;
-  $('stV').textContent=(st>0?'+':'')+st.toFixed(1)+' st';
-  $('bassV').textContent=b+' dB';
-  store.set('dsp',JSON.stringify({s,v,b}));
+  const st=12*Math.log2(s);
+  $('stV').textContent=(st>0?'+':'')+st.toFixed(1)+' semitones';
+  $('bassV').textContent=b+'%';
+  store.set('dsp',JSON.stringify({s,b}));
+  if(!ctx)return;
+  if(playing){offset=pos();startCtx=ctx.currentTime}
+  curRate=s;if(src)src.playbackRate.value=s;
+  const t=ctx.currentTime;
+  nodes.bassF.gain.setTargetAtTime(b*0.3,t,0.02);
+  nodes.punch.gain.setTargetAtTime(b*0.12,t,0.02);
+  nodes.out.gain.setTargetAtTime(0.95-b*0.004,t,0.02);
+  if(b){const g=1+b/8,c=new Float32Array(2048);for(let i=0;i<2048;i++){const x=i/1024-1;c[i]=Math.tanh(g*x)/Math.tanh(g)}nodes.shaper.curve=c}else nodes.shaper.curve=null;
 }
 ['spd','bass'].forEach(i=>$(i).addEventListener('input',applyDsp));
-$('vinyl').addEventListener('change',applyDsp);
-try{const d=JSON.parse(store.get('dsp')||'null');if(d){$('spd').value=d.s;$('vinyl').checked=d.v;$('bass').value=d.b}}catch(e){}
+try{const d=JSON.parse(store.get('dsp')||'null');if(d){$('spd').value=d.s;$('bass').value=d.b}}catch(e){}
 applyDsp();
 
+function ui(){$('play').textContent=playing?'⏸':'▶'}
+function killSrc(){if(src){const s=src;src=null;s.onended=null;try{s.stop()}catch(e){}s.disconnect()}}
+function startSrc(){
+  killSrc();
+  src=ctx.createBufferSource();src.buffer=buf;src.playbackRate.value=curRate=+$('spd').value;
+  src.connect(nodes.bassF);
+  const mine=src;
+  src.onended=()=>{if(src!==mine)return;src=null;playing=false;offset=0;ui();if(tracks.length>1)playIdx(idx+1)};
+  src.start(0,Math.min(offset,Math.max(0,buf.duration-0.01)));
+  startCtx=ctx.currentTime;playing=true;ui();
+}
+function stopAll(){killSrc();playing=false;buf=null;offset=0;ui();$('cur').textContent='0:00';$('dur').textContent='0:00';$('seek').value=0}
 async function playIdx(i){
   if(!tracks.length)return;
   idx=(i+tracks.length)%tracks.length;
-  if(url)URL.revokeObjectURL(url);
-  url=URL.createObjectURL(tracks[idx].blob);
-  a.src=url;graph();applyDsp();
-  try{await ctx.resume();await a.play()}catch(e){say('Tap play to start.')}
-  $('now').textContent=tracks[idx].title;
-  render();
+  setup();ctx.resume();
+  const id=++loadId;killSrc();playing=false;buf=null;offset=0;ui();
+  $('now').textContent=tracks[idx].title;render();say('Loading…');
   if('mediaSession' in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:tracks[idx].title,artist:'Aura Offline'});
+  try{
+    const b=await ctx.decodeAudioData(await tracks[idx].blob.arrayBuffer());
+    if(id!==loadId)return;
+    buf=b;$('dur').textContent=fmt(b.duration);say('');startSrc();
+  }catch(e){if(id===loadId)say('Could not decode this file. Try mp3, m4a or mp4.')}
 }
-$('play').onclick=()=>{if(idx<0)return playIdx(0);graph();ctx.resume();a.paused?a.play():a.pause()};
+$('play').onclick=()=>{
+  if(!buf)return playIdx(Math.max(idx,0));
+  setup();ctx.resume();
+  if(playing){offset=pos();killSrc();playing=false;ui()}else startSrc();
+};
 $('prev').onclick=()=>playIdx(idx-1);
 $('next').onclick=()=>playIdx(idx+1);
-a.onplay=()=>$('play').textContent='⏸';
-a.onpause=()=>$('play').textContent='▶';
-a.onended=()=>{if(tracks.length>1)playIdx(idx+1)};
-a.onloadedmetadata=()=>$('dur').textContent=fmt(a.duration);
-a.ontimeupdate=()=>{if(seeking||!a.duration)return;$('cur').textContent=fmt(a.currentTime);$('seek').value=a.currentTime/a.duration*1000};
-$('seek').oninput=e=>{seeking=true;if(a.duration)$('cur').textContent=fmt(e.target.value/1000*a.duration)};
-$('seek').onchange=e=>{if(a.duration)a.currentTime=e.target.value/1000*a.duration;seeking=false};
+$('seek').oninput=e=>{seeking=true;if(buf)$('cur').textContent=fmt(e.target.value/1000*buf.duration)};
+$('seek').onchange=e=>{if(buf){offset=e.target.value/1000*buf.duration;if(playing)startSrc()}seeking=false};
+setInterval(()=>{if(!buf||seeking)return;$('cur').textContent=fmt(pos());$('seek').value=pos()/buf.duration*1000},250);
 if('mediaSession' in navigator){
-  navigator.mediaSession.setActionHandler('play',()=>a.play());
-  navigator.mediaSession.setActionHandler('pause',()=>a.pause());
+  navigator.mediaSession.setActionHandler('play',()=>{if(!playing)$('play').onclick()});
+  navigator.mediaSession.setActionHandler('pause',()=>{if(playing)$('play').onclick()});
   navigator.mediaSession.setActionHandler('previoustrack',()=>playIdx(idx-1));
   navigator.mediaSession.setActionHandler('nexttrack',()=>playIdx(idx+1));
 }
@@ -148,7 +171,7 @@ function render(){
     const r=document.createElement('div');r.className='track'+(i===idx?' on':'');
     const b=document.createElement('button');b.className='t';b.textContent=t.title;b.onclick=()=>playIdx(i);
     const x=document.createElement('button');x.className='x';x.textContent='🗑';x.setAttribute('aria-label','Delete '+t.title);
-    x.onclick=async()=>{if(i===idx){a.pause();idx=-1;$('now').textContent='Nothing playing'}await del(t.id);refresh()};
+    x.onclick=async()=>{if(i===idx){stopAll();idx=-1;$('now').textContent='Nothing playing'}await del(t.id);refresh()};
     r.append(b,x);L.append(r);
   });
 }
