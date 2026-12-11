@@ -26,7 +26,7 @@ input[type=range]{width:100%;accent-color:var(--hot);height:32px}
 .track .t{flex:1;text-align:left;background:none;border:0;padding:8px 4px;overflow-wrap:anywhere}
 .track.on .t{color:var(--hot)}
 .track .x{flex:0 0 44px;padding:0}
-#msg{color:var(--dim);font-size:13px;min-height:18px;margin-top:6px}
+#msg,#pmsg{color:var(--dim);font-size:13px;min-height:18px;margin-top:6px}
 .empty{color:var(--dim);padding:6px 0}
 label.sw{display:flex;justify-content:space-between;align-items:center;margin:8px 0}
 label.sw input{width:22px;height:22px;accent-color:var(--hot)}
@@ -37,6 +37,7 @@ label.sw input{width:22px;height:22px;accent-color:var(--hot)}
 
 <section aria-label="Player">
   <div class="now" id="now">Nothing playing</div>
+  <div id="pmsg" role="status"></div>
   <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek">
   <div class="between"><span id="cur">0:00</span><span id="dur">0:00</span></div>
   <div class="row" style="margin-top:8px">
@@ -84,7 +85,7 @@ const del=id=>tx('readwrite',s=>s.delete(id));
 
 /* ---------- audio engine: Web Audio buffer, speed and pitch move together ---------- */
 try{navigator.audioSession.type='playback'}catch(e){}
-let ctx,nodes={},buf=null,src=null,offset=0,startCtx=0,curRate=1,playing=false,tracks=[],idx=-1,seeking=false,loadId=0;
+let lastT=0,lastMove=0,el=null,elSrc=null,elUrl=null,mode='buf',ctx,nodes={},buf=null,src=null,offset=0,startCtx=0,curRate=1,playing=false,tracks=[],idx=-1,seeking=false,loadId=0;
 function setup(){
   if(ctx)return;
   ctx=new (window.AudioContext||window.webkitAudioContext)();
@@ -106,6 +107,7 @@ function applyDsp(){
   $('bassV').textContent=b+'%';
   store.set('dsp',JSON.stringify({s,b}));
   if(!ctx)return;
+  if(mode==='el'&&el)applyEl();
   if(playing){offset=pos();startCtx=ctx.currentTime}
   curRate=s;if(src)src.playbackRate.value=s;
   const t=ctx.currentTime;
@@ -118,6 +120,32 @@ function applyDsp(){
 try{const d=JSON.parse(store.get('dsp')||'null');if(d){$('spd').value=d.s;$('bass').value=d.b}}catch(e){}
 applyDsp();
 
+function applyEl(){
+  const raw=+$('spd').value,r=Math.max(0.5,Math.min(2,raw));
+  el.defaultPlaybackRate=r;el.playbackRate=r;
+  el.preservesPitch=el.webkitPreservesPitch=el.mozPreservesPitch=false;
+  if(raw!==r)say('Basic playback only goes 0.5× to 2×. Use mp3 or m4a for more.');
+}
+/* self-heal: if the video loops, jumps or freezes, resume from where it should be */
+function watch(){
+  if(mode!=='el'||!el||el.paused||seeking)return;
+  const now=performance.now(),t=el.currentTime;
+  if(t<lastT-0.3){el.currentTime=lastT;el.play().catch(()=>{});lastMove=now;return}
+  if(t>lastT+0.02){lastT=t;lastMove=now;return}
+  if(now-lastMove>1500){el.currentTime=lastT+0.05*el.playbackRate;el.play().catch(()=>{});lastMove=now}
+}
+function playEl(blob){
+  mode='el';
+  if(!el){el=new Audio();el.preload='auto';
+    el.onended=()=>{if(tracks.length>1)playIdx(idx+1)};
+    el.onplay=()=>{playing=true;ui()};el.onpause=()=>{playing=false;ui()};
+    el.onloadedmetadata=()=>{$('dur').textContent=fmt(el.duration);applyEl()};el.onplaying=applyEl;
+    el.onerror=()=>say('This file can\'t be played. Try converting it to mp3, m4a or mp4.');}
+  if(!elSrc){elSrc=ctx.createMediaElementSource(el);elSrc.connect(nodes.bassF)}
+  if(elUrl)URL.revokeObjectURL(elUrl);
+  elUrl=URL.createObjectURL(blob);lastT=0;lastMove=performance.now();el.src=elUrl;applyEl();
+  el.play().then(()=>say('')).catch(()=>say('Tap play to start.'));
+}
 function ui(){$('play').textContent=playing?'⏸':'▶'}
 function killSrc(){if(src){const s=src;src=null;s.onended=null;try{s.stop()}catch(e){}s.disconnect()}}
 function startSrc(){
@@ -129,21 +157,22 @@ function startSrc(){
   src.start(0,Math.min(offset,Math.max(0,buf.duration-0.01)));
   startCtx=ctx.currentTime;playing=true;ui();
 }
-function stopAll(){killSrc();playing=false;buf=null;offset=0;ui();$('cur').textContent='0:00';$('dur').textContent='0:00';$('seek').value=0}
+function stopAll(){if(el)el.pause();killSrc();playing=false;buf=null;offset=0;ui();$('cur').textContent='0:00';$('dur').textContent='0:00';$('seek').value=0}
 async function playIdx(i){
   if(!tracks.length)return;
   idx=(i+tracks.length)%tracks.length;
   setup();ctx.resume();
-  const id=++loadId;killSrc();playing=false;buf=null;offset=0;ui();
+  const id=++loadId;killSrc();if(el)el.pause();mode='buf';playing=false;buf=null;offset=0;ui();
   $('now').textContent=tracks[idx].title;render();say('Loading…');
   if('mediaSession' in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:tracks[idx].title,artist:'Aura Offline'});
   try{
-    const b=await ctx.decodeAudioData(await tracks[idx].blob.arrayBuffer());
+    const b=await Promise.race([ctx.decodeAudioData(await tracks[idx].blob.arrayBuffer()),new Promise((_,no)=>setTimeout(()=>no(new Error('timeout')),20000))]);
     if(id!==loadId)return;
     buf=b;$('dur').textContent=fmt(b.duration);say('');startSrc();
-  }catch(e){if(id===loadId)say('Could not decode this file. Try mp3, m4a or mp4.')}
+  }catch(e){if(id===loadId){say('Using basic playback for this file.');playEl(tracks[idx].blob)}}
 }
 $('play').onclick=()=>{
+  if(mode==='el'&&el){setup();ctx.resume();el.paused?el.play():el.pause();return}
   if(!buf)return playIdx(Math.max(idx,0));
   setup();ctx.resume();
   if(playing){offset=pos();killSrc();playing=false;ui()}else startSrc();
@@ -151,8 +180,8 @@ $('play').onclick=()=>{
 $('prev').onclick=()=>playIdx(idx-1);
 $('next').onclick=()=>playIdx(idx+1);
 $('seek').oninput=e=>{seeking=true;if(buf)$('cur').textContent=fmt(e.target.value/1000*buf.duration)};
-$('seek').onchange=e=>{if(buf){offset=e.target.value/1000*buf.duration;if(playing)startSrc()}seeking=false};
-setInterval(()=>{if(!buf||seeking)return;$('cur').textContent=fmt(pos());$('seek').value=pos()/buf.duration*1000},250);
+$('seek').onchange=e=>{if(mode==='el'&&el&&el.duration){el.currentTime=lastT=e.target.value/1000*el.duration;lastMove=performance.now()}else if(buf){offset=e.target.value/1000*buf.duration;if(playing)startSrc()}seeking=false};
+setInterval(()=>{watch();if(seeking)return;if(mode==='el'&&el&&el.duration){$('cur').textContent=fmt(el.currentTime);$('seek').value=el.currentTime/el.duration*1000;return}if(!buf)return;$('cur').textContent=fmt(pos());$('seek').value=pos()/buf.duration*1000},250);
 if('mediaSession' in navigator){
   navigator.mediaSession.setActionHandler('play',()=>{if(!playing)$('play').onclick()});
   navigator.mediaSession.setActionHandler('pause',()=>{if(playing)$('play').onclick()});
@@ -162,7 +191,7 @@ if('mediaSession' in navigator){
 function fmt(t){if(!isFinite(t))return'0:00';t=Math.floor(t);return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')}
 
 /* ---------- library ---------- */
-function say(m){$('msg').textContent=m}
+function say(m){$('msg').textContent=m;$('pmsg').textContent=m}
 async function refresh(){tracks=await all();if(idx>=tracks.length)idx=-1;render()}
 function render(){
   const L=$('list');L.textContent='';
