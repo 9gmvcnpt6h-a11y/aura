@@ -98,6 +98,7 @@ function setup(){
   nodes={bassF,punch,shaper,out};
   applyDsp();
 }
+const R=()=>(mode==='el'&&el?el.playbackRate:curRate)||1;
 const pos=()=>buf?Math.min(buf.duration,offset+(playing?(ctx.currentTime-startCtx)*curRate:0)):0;
 function applyDsp(){
   const s=+$('spd').value,b=+$('bass').value;
@@ -169,7 +170,7 @@ async function playIdx(i){
     const b=await Promise.race([ctx.decodeAudioData(await tracks[idx].blob.arrayBuffer()),new Promise((_,no)=>setTimeout(()=>no(new Error('timeout')),20000))]);
     if(id!==loadId)return;
     buf=b;$('dur').textContent=fmt(b.duration);say('');startSrc();
-  }catch(e){if(id===loadId){say('Using basic playback for this file.');playEl(tracks[idx].blob)}}
+  }catch(e){if(id===loadId){say('Fast mode failed ('+(e&&e.message||e)+'). Using basic playback.');playEl(tracks[idx].blob)}}
 }
 $('play').onclick=()=>{
   if(mode==='el'&&el){setup();ctx.resume();el.paused?el.play():el.pause();return}
@@ -179,9 +180,9 @@ $('play').onclick=()=>{
 };
 $('prev').onclick=()=>playIdx(idx-1);
 $('next').onclick=()=>playIdx(idx+1);
-$('seek').oninput=e=>{seeking=true;if(buf)$('cur').textContent=fmt(e.target.value/1000*buf.duration)};
+$('seek').oninput=e=>{seeking=true;const D=mode==='el'&&el?el.duration:buf&&buf.duration;if(D)$('cur').textContent=fmt(e.target.value/1000*D/R())};
 $('seek').onchange=e=>{if(mode==='el'&&el&&el.duration){el.currentTime=lastT=e.target.value/1000*el.duration;lastMove=performance.now()}else if(buf){offset=e.target.value/1000*buf.duration;if(playing)startSrc()}seeking=false};
-setInterval(()=>{watch();if(seeking)return;if(mode==='el'&&el&&el.duration){$('cur').textContent=fmt(el.currentTime);$('seek').value=el.currentTime/el.duration*1000;return}if(!buf)return;$('cur').textContent=fmt(pos());$('seek').value=pos()/buf.duration*1000},250);
+setInterval(()=>{watch();if(seeking)return;if(mode==='el'&&el&&el.duration){$('cur').textContent=fmt(el.currentTime/R());$('dur').textContent=fmt(el.duration/R());$('seek').value=el.currentTime/el.duration*1000;return}if(!buf)return;$('cur').textContent=fmt(pos()/R());$('dur').textContent=fmt(buf.duration/R());$('seek').value=pos()/buf.duration*1000},250);
 if('mediaSession' in navigator){
   navigator.mediaSession.setActionHandler('play',()=>{if(!playing)$('play').onclick()});
   navigator.mediaSession.setActionHandler('pause',()=>{if(playing)$('play').onclick()});
