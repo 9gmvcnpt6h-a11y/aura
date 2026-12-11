@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14110f">
+<title>Aura Offline</title>
+<style>
+:root{--bg:#14110f;--panel:#201b18;--line:#3a312b;--text:#f3ebe2;--dim:#a79a8c;--hot:#ff6a3d;--cool:#5ec8c0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 "Avenir Next",Avenir,"Segoe UI",system-ui,sans-serif;padding:max(14px,env(safe-area-inset-top)) 14px max(24px,env(safe-area-inset-bottom));max-width:560px;margin-inline:auto}
+h1{font:800 26px/1 "Avenir Next Condensed","Arial Narrow",system-ui,sans-serif;letter-spacing:-.01em;margin:6px 0 14px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+h2{font-size:15px;margin:0 0 10px;font-weight:700}
+button,.btn{font:inherit;font-weight:600;background:#2c2521;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:11px 14px;min-height:44px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+button.hot,.btn.hot{background:var(--hot);border-color:var(--hot);color:#1a0d07}
+button:focus-visible,input:focus-visible,.btn:focus-within{outline:2px solid var(--cool);outline-offset:2px}
+input[type=text],input[type=url]{width:100%;font:inherit;background:#17130f;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:11px;margin-bottom:8px;min-height:44px}
+input[type=range]{width:100%;accent-color:var(--hot);height:32px}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1}
+.between{display:flex;justify-content:space-between;color:var(--dim);font-size:13px}
+.now{font-size:18px;font-weight:700;min-height:26px;overflow-wrap:anywhere}
+.val{color:var(--cool);font-variant-numeric:tabular-nums;font-weight:700}
+.track{display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid var(--line)}
+.track:first-of-type{border-top:0}
+.track .t{flex:1;text-align:left;background:none;border:0;padding:8px 4px;overflow-wrap:anywhere}
+.track.on .t{color:var(--hot)}
+.track .x{flex:0 0 44px;padding:0}
+#msg{color:var(--dim);font-size:13px;min-height:18px;margin-top:6px}
+.empty{color:var(--dim);padding:6px 0}
+label.sw{display:flex;justify-content:space-between;align-items:center;margin:8px 0}
+label.sw input{width:22px;height:22px;accent-color:var(--hot)}
+</style>
+</head>
+<body>
+<h1>Aura Offline</h1>
+
+<section aria-label="Player">
+  <div class="now" id="now">Nothing playing</div>
+  <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek">
+  <div class="between"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+  <div class="row" style="margin-top:8px">
+    <button id="prev" aria-label="Previous">⏮</button>
+    <button id="play" class="hot" aria-label="Play or pause">▶</button>
+    <button id="next" aria-label="Next">⏭</button>
+  </div>
+</section>
+
+<section aria-label="Sound">
+  <div class="between"><span>Speed</span><span class="val" id="spdV">1.00×</span></div>
+  <input type="range" id="spd" min="0.5" max="2" step="0.05" value="1" aria-label="Speed">
+  <label class="sw"><span>Pitch follows speed <span class="val" id="stV"></span></span><input type="checkbox" id="vinyl" checked></label>
+  <div class="between"><span>Bass boost</span><span class="val" id="bassV">0 dB</span></div>
+  <input type="range" id="bass" min="0" max="18" step="1" value="0" aria-label="Bass boost">
+</section>
+
+<section aria-label="Library">
+  <h2>Offline library</h2>
+  <div id="list"></div>
+</section>
+
+<section aria-label="Add">
+  <h2>Add from gallery</h2>
+  <label class="btn hot" style="width:100%">Choose videos or audio
+    <input type="file" id="files" accept="video/*,audio/*" multiple hidden>
+  </label>
+  <h2 style="margin-top:16px">Save a YouTube link</h2>
+  <input type="url" id="yt" placeholder="Paste YouTube link" inputmode="url">
+  <input type="text" id="srv" placeholder="Your server, e.g. http://localhost:8787" autocapitalize="off">
+  <button id="ytGo" style="width:100%">Save audio offline</button>
+  <div id="msg" role="status"></div>
+</section>
+
+<script>
+const $=id=>document.getElementById(id);
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+
+/* ---------- storage (IndexedDB) ---------- */
+const dbp=new Promise((ok,no)=>{const r=indexedDB.open('aura',1);r.onupgradeneeded=()=>r.result.createObjectStore('t',{keyPath:'id'});r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+async function tx(mode,fn){const d=await dbp;return new Promise((ok,no)=>{const t=d.transaction('t',mode);const q=fn(t.objectStore('t'));t.oncomplete=()=>ok(q&&q.result);t.onerror=()=>no(t.error)})}
+const all=()=>tx('readonly',s=>s.getAll()).then(a=>a.sort((x,y)=>x.added-y.added));
+const put=r=>tx('readwrite',s=>s.put(r));
+const del=id=>tx('readwrite',s=>s.delete(id));
+
+/* ---------- audio engine ---------- */
+const a=new Audio();a.preload='metadata';
+let ctx,bassF,tracks=[],idx=-1,url=null,seeking=false;
+function graph(){
+  if(ctx)return;
+  ctx=new (window.AudioContext||window.webkitAudioContext)();
+  const src=ctx.createMediaElementSource(a);
+  bassF=ctx.createBiquadFilter();bassF.type='lowshelf';bassF.frequency.value=90;
+  src.connect(bassF);bassF.connect(ctx.destination);
+  applyDsp();
+}
+function applyDsp(){
+  const s=+$('spd').value,v=$('vinyl').checked,b=+$('bass').value;
+  a.playbackRate=s;
+  a.preservesPitch=a.mozPreservesPitch=a.webkitPreservesPitch=!v;
+  if(bassF)bassF.gain.value=b;
+  $('spdV').textContent=s.toFixed(2)+'×';
+  const st=v?12*Math.log2(s):0;
+  $('stV').textContent=(st>0?'+':'')+st.toFixed(1)+' st';
+  $('bassV').textContent=b+' dB';
+  store.set('dsp',JSON.stringify({s,v,b}));
+}
+['spd','bass'].forEach(i=>$(i).addEventListener('input',applyDsp));
+$('vinyl').addEventListener('change',applyDsp);
+try{const d=JSON.parse(store.get('dsp')||'null');if(d){$('spd').value=d.s;$('vinyl').checked=d.v;$('bass').value=d.b}}catch(e){}
+applyDsp();
+
+async function playIdx(i){
+  if(!tracks.length)return;
+  idx=(i+tracks.length)%tracks.length;
+  if(url)URL.revokeObjectURL(url);
+  url=URL.createObjectURL(tracks[idx].blob);
+  a.src=url;graph();applyDsp();
+  try{await ctx.resume();await a.play()}catch(e){say('Tap play to start.')}
+  $('now').textContent=tracks[idx].title;
+  render();
+  if('mediaSession' in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:tracks[idx].title,artist:'Aura Offline'});
+}
+$('play').onclick=()=>{if(idx<0)return playIdx(0);graph();ctx.resume();a.paused?a.play():a.pause()};
+$('prev').onclick=()=>playIdx(idx-1);
+$('next').onclick=()=>playIdx(idx+1);
+a.onplay=()=>$('play').textContent='⏸';
+a.onpause=()=>$('play').textContent='▶';
+a.onended=()=>{if(tracks.length>1)playIdx(idx+1)};
+a.onloadedmetadata=()=>$('dur').textContent=fmt(a.duration);
+a.ontimeupdate=()=>{if(seeking||!a.duration)return;$('cur').textContent=fmt(a.currentTime);$('seek').value=a.currentTime/a.duration*1000};
+$('seek').oninput=e=>{seeking=true;if(a.duration)$('cur').textContent=fmt(e.target.value/1000*a.duration)};
+$('seek').onchange=e=>{if(a.duration)a.currentTime=e.target.value/1000*a.duration;seeking=false};
+if('mediaSession' in navigator){
+  navigator.mediaSession.setActionHandler('play',()=>a.play());
+  navigator.mediaSession.setActionHandler('pause',()=>a.pause());
+  navigator.mediaSession.setActionHandler('previoustrack',()=>playIdx(idx-1));
+  navigator.mediaSession.setActionHandler('nexttrack',()=>playIdx(idx+1));
+}
+function fmt(t){if(!isFinite(t))return'0:00';t=Math.floor(t);return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')}
+
+/* ---------- library ---------- */
+function say(m){$('msg').textContent=m}
+async function refresh(){tracks=await all();if(idx>=tracks.length)idx=-1;render()}
+function render(){
+  const L=$('list');L.textContent='';
+  if(!tracks.length){const p=document.createElement('div');p.className='empty';p.textContent='Nothing saved yet. Add a video or audio file below.';L.append(p);return}
+  tracks.forEach((t,i)=>{
+    const r=document.createElement('div');r.className='track'+(i===idx?' on':'');
+    const b=document.createElement('button');b.className='t';b.textContent=t.title;b.onclick=()=>playIdx(i);
+    const x=document.createElement('button');x.className='x';x.textContent='🗑';x.setAttribute('aria-label','Delete '+t.title);
+    x.onclick=async()=>{if(i===idx){a.pause();idx=-1;$('now').textContent='Nothing playing'}await del(t.id);refresh()};
+    r.append(b,x);L.append(r);
+  });
+}
+async function save(blob,title){await put({id:Date.now()+Math.random().toString(36).slice(2,6),title,blob,added:Date.now()});await refresh()}
+
+$('files').onchange=async e=>{
+  const fs=[...e.target.files];let n=0;
+  for(const f of fs){try{say('Saving '+f.name+'…');await save(f.slice(0,f.size,f.type),f.name.replace(/\.[^.]+$/,''));n++}catch(err){say('Could not save '+f.name+': '+err.message)}}
+  if(n)say('Saved '+n+' file'+(n>1?'s':'')+' for offline.');
+  e.target.value='';
+};
+
+/* ---------- YouTube via your own server ---------- */
+$('srv').value=store.get('srv')||(location.protocol.startsWith('http')?location.origin:'');
+$('ytGo').onclick=async()=>{
+  const link=$('yt').value.trim(),srv=$('srv').value.trim().replace(/\/$/,'');
+  if(!/youtu/.test(link))return say('Paste a YouTube link first.');
+  if(!srv)return say('Enter your server address (see server.py).');
+  store.set('srv',srv);$('ytGo').disabled=true;say('Downloading audio… this can take a minute.');
+  try{
+    const r=await fetch(srv+'/audio?url='+encodeURIComponent(link));
+    if(!r.ok)throw new Error('Server said '+r.status);
+    const title=decodeURIComponent(r.headers.get('X-Title')||'YouTube audio');
+    await save(await r.blob(),title);
+    $('yt').value='';say('Saved “'+title+'” for offline.');
+  }catch(err){say('Failed: '+err.message+'. Is server.py running and reachable?')}
+  $('ytGo').disabled=false;
+};
+
+refresh();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
